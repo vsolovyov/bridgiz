@@ -8,8 +8,13 @@ const log = std.log.scoped(.lsp);
 pub const LspClient = struct {
     alloc: Allocator,
     process: std.process.Child,
+    lsp_cmd: []const u8,
+    root_uri: []const u8 = "",
     next_id: i64 = 1,
     diag_buf: std.StringHashMapUnmanaged(json.Value) = .empty,
+    open_versions: std.StringHashMapUnmanaged(i64) = .empty,
+    /// Arena for LSP response JSON — reset before each sendRequest
+    resp_arena: std.heap.ArenaAllocator,
 
     pub fn spawn(alloc: Allocator, lsp_cmd: []const u8) !LspClient {
         var child = std.process.Child.init(&.{lsp_cmd}, alloc);
@@ -17,11 +22,28 @@ pub const LspClient = struct {
         child.stdout_behavior = .Pipe;
         child.stderr_behavior = .Pipe;
         try child.spawn();
-        return .{ .alloc = alloc, .process = child };
+        return .{ .alloc = alloc, .process = child, .lsp_cmd = lsp_cmd, .resp_arena = std.heap.ArenaAllocator.init(alloc) };
     }
 
     pub fn deinit(self: *LspClient) void {
         _ = self.process.kill() catch {};
+        self.resp_arena.deinit();
+    }
+
+    pub fn respawn(self: *LspClient) !void {
+        log.warn("respawning ZLS", .{});
+        _ = self.process.kill() catch {};
+
+        var child = std.process.Child.init(&.{self.lsp_cmd}, self.alloc);
+        child.stdin_behavior = .Pipe;
+        child.stdout_behavior = .Pipe;
+        child.stderr_behavior = .Pipe;
+        try child.spawn();
+        self.process = child;
+        self.next_id = 1;
+        self.open_versions.clearRetainingCapacity();
+
+        _ = try self.doInitialize();
     }
 
     pub fn dumpStderr(self: *LspClient) void {
@@ -32,7 +54,12 @@ pub const LspClient = struct {
     }
 
     pub fn initialize(self: *LspClient, root_uri: []const u8) !json.Value {
-        const params =
+        self.root_uri = root_uri;
+        return self.doInitialize();
+    }
+
+    fn doInitialize(self: *LspClient) !json.Value {
+        const params_tmpl =
             \\{{
             \\  "processId": null,
             \\  "rootUri": "{s}",
@@ -46,20 +73,31 @@ pub const LspClient = struct {
             \\  }}
             \\}}
         ;
-        const params_str = try std.fmt.allocPrint(self.alloc, params, .{root_uri});
+        const params_str = try std.fmt.allocPrint(self.alloc, params_tmpl, .{self.root_uri});
         defer self.alloc.free(params_str);
 
         const parsed = try json.parseFromSlice(json.Value, self.alloc, params_str, .{});
         defer parsed.deinit();
 
         const resp = try self.sendRequest("initialize", parsed.value);
-        // LSP spec requires {} for initialized params
         const empty_parsed = try json.parseFromSlice(json.Value, self.alloc, "{}", .{});
         try self.sendNotification("initialized", empty_parsed.value);
         return resp;
     }
 
-    pub fn didOpen(self: *LspClient, uri: []const u8, text: []const u8) !void {
+    pub fn ensureOpen(self: *LspClient, uri: []const u8, text: []const u8) !void {
+        const gop = try self.open_versions.getOrPut(self.alloc, uri);
+        if (gop.found_existing) {
+            gop.value_ptr.* += 1;
+            try self.didChange(uri, gop.value_ptr.*, text);
+        } else {
+            gop.key_ptr.* = try self.alloc.dupe(u8, uri);
+            gop.value_ptr.* = 1;
+            try self.didOpen(uri, text);
+        }
+    }
+
+    fn didOpen(self: *LspClient, uri: []const u8, text: []const u8) !void {
         var obj = json.Value{ .object = json.ObjectMap.init(self.alloc) };
         defer obj.object.deinit();
 
@@ -75,7 +113,7 @@ pub const LspClient = struct {
         try self.sendNotification("textDocument/didOpen", obj);
     }
 
-    pub fn didClose(self: *LspClient, uri: []const u8) !void {
+    fn didChange(self: *LspClient, uri: []const u8, version: i64, text: []const u8) !void {
         var obj = json.Value{ .object = json.ObjectMap.init(self.alloc) };
         defer obj.object.deinit();
 
@@ -83,9 +121,19 @@ pub const LspClient = struct {
         defer td.object.deinit();
 
         try td.object.put("uri", .{ .string = uri });
+        try td.object.put("version", .{ .integer = version });
         try obj.object.put("textDocument", td);
 
-        try self.sendNotification("textDocument/didClose", obj);
+        // Full document sync
+        var change = json.Value{ .object = json.ObjectMap.init(self.alloc) };
+        defer change.object.deinit();
+        try change.object.put("text", .{ .string = text });
+
+        var changes_arr: std.ArrayListUnmanaged(json.Value) = .empty;
+        try changes_arr.append(self.alloc, change);
+        try obj.object.put("contentChanges", .{ .array = .{ .items = changes_arr.items, .capacity = changes_arr.capacity, .allocator = self.alloc } });
+
+        try self.sendNotification("textDocument/didChange", obj);
     }
 
     pub fn hover(self: *LspClient, uri: []const u8, line: i64, col: i64) !json.Value {
@@ -124,6 +172,7 @@ pub const LspClient = struct {
     fn sendRequest(self: *LspClient, method: []const u8, params: json.Value) !json.Value {
         const id = self.next_id;
         self.next_id += 1;
+        _ = self.resp_arena.reset(.retain_capacity);
 
         try self.writeMessage(id, method, params);
 
@@ -199,7 +248,7 @@ pub const LspClient = struct {
         const read = file.readAll(body) catch return error.ReadFailed;
         if (read != content_len) return error.EndOfStream;
 
-        const parsed = try json.parseFromSlice(json.Value, self.alloc, body, .{});
+        const parsed = try json.parseFromSlice(json.Value, self.resp_arena.allocator(), body, .{});
         return parsed.value;
     }
 

@@ -75,7 +75,9 @@ pub fn main() !void {
         defer alloc.free(line);
         if (line.len == 0) continue;
 
-        handleMcpMessage(alloc, line) catch |e| {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        handleMcpMessage(arena.allocator(), line) catch |e| {
             log.err("handle: {}", .{e});
         };
     }
@@ -99,8 +101,13 @@ fn handleMcpMessage(alloc: std.mem.Allocator, line: []const u8) !void {
         const params = msg.object.get("params") orelse return;
         const result = handleToolCall(alloc, params) catch |e| {
             client.dumpStderr();
+            if (e == error.BrokenPipe or e == error.EndOfStream or e == error.ReadFailed) {
+                client.respawn() catch |re| {
+                    log.err("respawn failed: {}", .{re});
+                };
+            }
             var err_buf: [256]u8 = undefined;
-            const err_msg = std.fmt.bufPrint(&err_buf, "tool error: {}", .{e}) catch "tool error";
+            const err_msg = std.fmt.bufPrint(&err_buf, "tool error: {s} (retry may work)", .{@errorName(e)}) catch "tool error";
             try mcpRespond(alloc, id, toolResultText(alloc, err_msg, true));
             log.err("tool call: {}", .{e});
             return;
@@ -151,7 +158,7 @@ fn handleDiagnostics(alloc: std.mem.Allocator, args: json.Value) !json.Value {
     const text = try readFile(alloc, file);
     defer alloc.free(text);
 
-    try client.didOpen(uri, text);
+    try client.ensureOpen(uri, text);
     _ = try client.hover(uri, 0, 0); // trigger analysis
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -183,7 +190,6 @@ fn handleDiagnostics(alloc: std.mem.Allocator, args: json.Value) !json.Value {
         try w.writeAll("No diagnostics received");
     }
 
-    try client.didClose(uri);
     return toolResultText(alloc, out.items, false);
 }
 
@@ -195,9 +201,8 @@ fn handleHover(alloc: std.mem.Allocator, args: json.Value) !json.Value {
     const text = try readFile(alloc, file);
     defer alloc.free(text);
 
-    try client.didOpen(uri, text);
+    try client.ensureOpen(uri, text);
     const result = try client.hover(uri, line - 1, col - 1);
-    try client.didClose(uri);
 
     if (result == .null) return toolResultText(alloc, "No hover information", false);
 
@@ -218,9 +223,8 @@ fn handleDefinition(alloc: std.mem.Allocator, args: json.Value) !json.Value {
     const text = try readFile(alloc, file);
     defer alloc.free(text);
 
-    try client.didOpen(uri, text);
+    try client.ensureOpen(uri, text);
     const result = try client.definition(uri, line - 1, col - 1);
-    try client.didClose(uri);
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     try fmtLocations(out.writer(alloc), result);
@@ -235,9 +239,8 @@ fn handleReferences(alloc: std.mem.Allocator, args: json.Value) !json.Value {
     const text = try readFile(alloc, file);
     defer alloc.free(text);
 
-    try client.didOpen(uri, text);
+    try client.ensureOpen(uri, text);
     const result = try client.references(uri, line - 1, col - 1);
-    try client.didClose(uri);
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     try fmtLocations(out.writer(alloc), result);
