@@ -1,0 +1,228 @@
+const std = @import("std");
+const json = std.json;
+const Allocator = std.mem.Allocator;
+const File = std.fs.File;
+
+const log = std.log.scoped(.lsp);
+
+pub const LspClient = struct {
+    alloc: Allocator,
+    process: std.process.Child,
+    next_id: i64 = 1,
+    diag_buf: std.StringHashMapUnmanaged(json.Value) = .empty,
+
+    pub fn spawn(alloc: Allocator, lsp_cmd: []const u8) !LspClient {
+        var child = std.process.Child.init(&.{lsp_cmd}, alloc);
+        child.stdin_behavior = .Pipe;
+        child.stdout_behavior = .Pipe;
+        child.stderr_behavior = .Pipe;
+        try child.spawn();
+        return .{ .alloc = alloc, .process = child };
+    }
+
+    pub fn deinit(self: *LspClient) void {
+        _ = self.process.kill() catch {};
+    }
+
+    pub fn dumpStderr(self: *LspClient) void {
+        const f = self.process.stderr orelse return;
+        var buf: [4096]u8 = undefined;
+        const n = f.read(&buf) catch return;
+        if (n > 0) log.err("ZLS stderr: {s}", .{buf[0..n]});
+    }
+
+    pub fn initialize(self: *LspClient, root_uri: []const u8) !json.Value {
+        const params =
+            \\{{
+            \\  "processId": null,
+            \\  "rootUri": "{s}",
+            \\  "capabilities": {{
+            \\    "textDocument": {{
+            \\      "hover": {{ "contentFormat": ["plaintext", "markdown"] }},
+            \\      "definition": {{}},
+            \\      "references": {{}},
+            \\      "publishDiagnostics": {{ "relatedInformation": true }}
+            \\    }}
+            \\  }}
+            \\}}
+        ;
+        const params_str = try std.fmt.allocPrint(self.alloc, params, .{root_uri});
+        defer self.alloc.free(params_str);
+
+        const parsed = try json.parseFromSlice(json.Value, self.alloc, params_str, .{});
+        defer parsed.deinit();
+
+        const resp = try self.sendRequest("initialize", parsed.value);
+        // LSP spec requires {} for initialized params
+        const empty_parsed = try json.parseFromSlice(json.Value, self.alloc, "{}", .{});
+        try self.sendNotification("initialized", empty_parsed.value);
+        return resp;
+    }
+
+    pub fn didOpen(self: *LspClient, uri: []const u8, text: []const u8) !void {
+        var obj = json.Value{ .object = json.ObjectMap.init(self.alloc) };
+        defer obj.object.deinit();
+
+        var td = json.Value{ .object = json.ObjectMap.init(self.alloc) };
+        defer td.object.deinit();
+
+        try td.object.put("uri", .{ .string = uri });
+        try td.object.put("languageId", .{ .string = "zig" });
+        try td.object.put("version", .{ .integer = 1 });
+        try td.object.put("text", .{ .string = text });
+        try obj.object.put("textDocument", td);
+
+        try self.sendNotification("textDocument/didOpen", obj);
+    }
+
+    pub fn didClose(self: *LspClient, uri: []const u8) !void {
+        var obj = json.Value{ .object = json.ObjectMap.init(self.alloc) };
+        defer obj.object.deinit();
+
+        var td = json.Value{ .object = json.ObjectMap.init(self.alloc) };
+        defer td.object.deinit();
+
+        try td.object.put("uri", .{ .string = uri });
+        try obj.object.put("textDocument", td);
+
+        try self.sendNotification("textDocument/didClose", obj);
+    }
+
+    pub fn hover(self: *LspClient, uri: []const u8, line: i64, col: i64) !json.Value {
+        return self.positionRequest("textDocument/hover", uri, line, col);
+    }
+
+    pub fn definition(self: *LspClient, uri: []const u8, line: i64, col: i64) !json.Value {
+        return self.positionRequest("textDocument/definition", uri, line, col);
+    }
+
+    pub fn references(self: *LspClient, uri: []const u8, line: i64, col: i64) !json.Value {
+        return self.positionRequest("textDocument/references", uri, line, col);
+    }
+
+    pub fn takeDiagnostics(self: *LspClient, uri: []const u8) ?json.Value {
+        const kv = self.diag_buf.fetchRemove(uri) orelse return null;
+        return kv.value;
+    }
+
+    // -- internals --
+
+    fn positionRequest(self: *LspClient, method: []const u8, uri: []const u8, line: i64, col: i64) !json.Value {
+        const template =
+            \\{{
+            \\  "textDocument": {{ "uri": "{s}" }},
+            \\  "position": {{ "line": {d}, "character": {d} }}
+            \\}}
+        ;
+        const s = try std.fmt.allocPrint(self.alloc, template, .{ uri, line, col });
+        defer self.alloc.free(s);
+        const parsed = try json.parseFromSlice(json.Value, self.alloc, s, .{});
+        defer parsed.deinit();
+        return self.sendRequest(method, parsed.value);
+    }
+
+    fn sendRequest(self: *LspClient, method: []const u8, params: json.Value) !json.Value {
+        const id = self.next_id;
+        self.next_id += 1;
+
+        try self.writeMessage(id, method, params);
+
+        while (true) {
+            const msg = try self.readLspMessage();
+            if (isResponse(msg, id)) {
+                if (msg.object.get("result")) |result| return result;
+                if (msg.object.get("error")) |err| {
+                    log.err("LSP error: {}", .{err});
+                    return err;
+                }
+                return .null;
+            }
+            self.handleNotification(msg);
+        }
+    }
+
+    fn sendNotification(self: *LspClient, method: []const u8, params: json.Value) !void {
+        try self.writeMessage(null, method, params);
+    }
+
+    fn writeMessage(self: *LspClient, id: ?i64, method: []const u8, params: json.Value) !void {
+        const file = self.process.stdin.?;
+
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(self.alloc);
+        const w = buf.writer(self.alloc);
+
+        const params_json = try json.Stringify.valueAlloc(self.alloc, params, .{});
+        defer self.alloc.free(params_json);
+
+        try w.writeAll("{\"jsonrpc\":\"2.0\"");
+        if (id) |i| try w.print(",\"id\":{d}", .{i});
+        try w.print(",\"method\":\"{s}\",\"params\":{s}}}", .{ method, params_json });
+
+        var hdr_tmp: [64]u8 = undefined;
+        const hdr = std.fmt.bufPrint(&hdr_tmp, "Content-Length: {d}\r\n\r\n", .{buf.items.len}) catch unreachable;
+        try file.writeAll(hdr);
+        try file.writeAll(buf.items);
+    }
+
+    fn readLspMessage(self: *LspClient) !json.Value {
+        const file = self.process.stdout.?;
+
+        // Read headers byte-by-byte until \r\n\r\n
+        var hdr_buf: [4096]u8 = undefined;
+        var hdr_len: usize = 0;
+        while (hdr_len + 1 < hdr_buf.len) {
+            const n = file.read(hdr_buf[hdr_len..][0..1]) catch return error.ReadFailed;
+            if (n == 0) return error.EndOfStream;
+            hdr_len += 1;
+            if (hdr_len >= 4 and std.mem.eql(u8, hdr_buf[hdr_len - 4 ..][0..4], "\r\n\r\n")) break;
+        }
+
+        // Parse Content-Length from headers
+        var content_len: usize = 0;
+        const headers = hdr_buf[0..hdr_len];
+        var start: usize = 0;
+        for (headers, 0..) |c, i| {
+            if (c == '\n') {
+                const line = std.mem.trimRight(u8, headers[start..i], "\r");
+                if (std.mem.startsWith(u8, line, "Content-Length: ")) {
+                    content_len = std.fmt.parseInt(usize, line["Content-Length: ".len..], 10) catch 0;
+                }
+                start = i + 1;
+            }
+        }
+        if (content_len == 0) return error.NoContentLength;
+
+        // Read body
+        const body = try self.alloc.alloc(u8, content_len);
+        defer self.alloc.free(body);
+        const read = file.readAll(body) catch return error.ReadFailed;
+        if (read != content_len) return error.EndOfStream;
+
+        const parsed = try json.parseFromSlice(json.Value, self.alloc, body, .{});
+        return parsed.value;
+    }
+
+    fn isResponse(msg: json.Value, expected_id: i64) bool {
+        if (msg != .object) return false;
+        const id_val = msg.object.get("id") orelse return false;
+        if (id_val != .integer or id_val.integer != expected_id) return false;
+        return msg.object.get("method") == null;
+    }
+
+    fn handleNotification(self: *LspClient, msg: json.Value) void {
+        const method_val = msg.object.get("method") orelse return;
+        if (method_val != .string) return;
+
+        if (std.mem.eql(u8, method_val.string, "textDocument/publishDiagnostics")) {
+            const params = msg.object.get("params") orelse return;
+            const uri_val = params.object.get("uri") orelse return;
+            if (uri_val != .string) return;
+
+            const key = self.alloc.dupe(u8, uri_val.string) catch return;
+            self.diag_buf.put(self.alloc, key, params) catch {
+                self.alloc.free(key);
+            };
+        }
+    }
+};
