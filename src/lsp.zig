@@ -145,7 +145,18 @@ pub const LspClient = struct {
     }
 
     pub fn references(self: *LspClient, uri: []const u8, line: i64, col: i64) !json.Value {
-        return self.positionRequest("textDocument/references", uri, line, col);
+        const template =
+            \\{{
+            \\  "textDocument": {{ "uri": "{s}" }},
+            \\  "position": {{ "line": {d}, "character": {d} }},
+            \\  "context": {{ "includeDeclaration": true }}
+            \\}}
+        ;
+        const s = try std.fmt.allocPrint(self.alloc, template, .{ uri, line, col });
+        defer self.alloc.free(s);
+        const parsed = try json.parseFromSlice(json.Value, self.alloc, s, .{});
+        defer parsed.deinit();
+        return self.sendRequest("textDocument/references", parsed.value);
     }
 
     pub fn takeDiagnostics(self: *LspClient, uri: []const u8) ?json.Value {
