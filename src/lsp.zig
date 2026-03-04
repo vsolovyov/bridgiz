@@ -1,7 +1,6 @@
 const std = @import("std");
 const json = std.json;
 const Allocator = std.mem.Allocator;
-const File = std.fs.File;
 
 const log = std.log.scoped(.lsp);
 
@@ -83,6 +82,7 @@ pub const LspClient = struct {
 
         const resp = try self.sendRequest("initialize", parsed.value);
         const empty_parsed = try json.parseFromSlice(json.Value, self.alloc, "{}", .{});
+        defer empty_parsed.deinit();
         try self.sendNotification("initialized", empty_parsed.value);
         return resp;
     }

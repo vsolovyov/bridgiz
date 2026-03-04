@@ -4,6 +4,8 @@ const lsp = @import("lsp.zig");
 
 const log = std.log.scoped(.bridgiz);
 
+const ToolDef = struct { name: []const u8, desc: []const u8, schema: []const u8 };
+
 const tool_defs = [_]ToolDef{
     .{
         .name = "diagnostics",
@@ -34,8 +36,6 @@ const tool_defs = [_]ToolDef{
         ,
     },
 };
-
-const ToolDef = struct { name: []const u8, desc: []const u8, schema: []const u8 };
 
 var client: lsp.LspClient = undefined;
 
@@ -98,7 +98,10 @@ fn handleMcpMessage(alloc: std.mem.Allocator, line: []const u8) !void {
     } else if (std.mem.eql(u8, method, "tools/list")) {
         try mcpRespond(alloc, id, try toolsList(alloc));
     } else if (std.mem.eql(u8, method, "tools/call")) {
-        const params = msg.object.get("params") orelse return;
+        const params = msg.object.get("params") orelse {
+            try mcpError(alloc, id, -32602, "Missing params");
+            return;
+        };
         const result = handleToolCall(alloc, params) catch |e| {
             client.dumpStderr();
             if (e == error.BrokenPipe or e == error.EndOfStream or e == error.ReadFailed) {
@@ -171,19 +174,29 @@ fn handleDiagnostics(alloc: std.mem.Allocator, args: json.Value) !json.Value {
             try w.writeAll("No diagnostics");
         } else {
             for (diags.array.items) |d| {
+                if (d != .object) continue;
                 const range = d.object.get("range") orelse continue;
+                if (range != .object) continue;
                 const start = range.object.get("start") orelse continue;
-                const ln = start.object.get("line").?.integer + 1;
-                const col = start.object.get("character").?.integer + 1;
-                const sev = if (d.object.get("severity")) |sv| switch (sv.integer) {
-                    1 => "error",
-                    2 => "warning",
-                    3 => "info",
-                    4 => "hint",
-                    else => "?",
-                } else "?";
-                const msg = if (d.object.get("message")) |m| m.string else "?";
-                try w.print("{s}:{d}:{d}: {s}: {s}\n", .{ file, ln, col, sev, msg });
+                if (start != .object) continue;
+                const ln_val = start.object.get("line") orelse continue;
+                const col_val = start.object.get("character") orelse continue;
+                if (ln_val != .integer or col_val != .integer) continue;
+                const sev = if (d.object.get("severity")) |sv|
+                    if (sv == .integer) switch (sv.integer) {
+                        1 => @as([]const u8, "error"),
+                        2 => "warning",
+                        3 => "info",
+                        4 => "hint",
+                        else => "?",
+                    } else "?"
+                else
+                    "?";
+                const msg = if (d.object.get("message")) |m|
+                    if (m == .string) m.string else "?"
+                else
+                    "?";
+                try w.print("{s}:{d}:{d}: {s}: {s}\n", .{ file, ln_val.integer + 1, col_val.integer + 1, sev, msg });
             }
         }
     } else {
@@ -206,13 +219,14 @@ fn handleHover(alloc: std.mem.Allocator, args: json.Value) !json.Value {
 
     if (result == .null) return try toolResultText(alloc, "No hover information", false);
 
-    if (result.object.get("contents")) |contents| {
-        if (contents == .string) return try toolResultText(alloc, contents.string, false);
-        if (contents == .object) {
-            if (contents.object.get("value")) |v| return try toolResultText(alloc, v.string, false);
-        }
-    }
-    return try toolResultText(alloc, "No hover information", false);
+    const contents = result.object.get("contents") orelse
+        return try toolResultText(alloc, "No hover information", false);
+    const text_out = switch (contents) {
+        .string => |s| s,
+        .object => |o| if (o.get("value")) |v| if (v == .string) v.string else null else null,
+        else => null,
+    } orelse return try toolResultText(alloc, "No hover information", false);
+    return try toolResultText(alloc, text_out, false);
 }
 
 const LspPositionFn = *const fn (*lsp.LspClient, []const u8, i64, i64) anyerror!json.Value;
@@ -292,13 +306,15 @@ fn fmtLocations(w: anytype, val: json.Value) !void {
 
 fn fmtOneLoc(w: anytype, loc: json.Value) !void {
     if (loc != .object) return;
-    const uri_s = (loc.object.get("uri") orelse return).string;
+    const uri_val = loc.object.get("uri") orelse return;
+    if (uri_val != .string) return;
     const range = loc.object.get("range") orelse return;
     const start = range.object.get("start") orelse return;
-    const ln = start.object.get("line").?.integer + 1;
-    const col = start.object.get("character").?.integer + 1;
-    const path = if (std.mem.startsWith(u8, uri_s, "file://")) uri_s[7..] else uri_s;
-    try w.print("{s}:{d}:{d}\n", .{ path, ln, col });
+    const ln_val = start.object.get("line") orelse return;
+    const col_val = start.object.get("character") orelse return;
+    if (ln_val != .integer or col_val != .integer) return;
+    const path = if (std.mem.startsWith(u8, uri_val.string, "file://")) uri_val.string[7..] else uri_val.string;
+    try w.print("{s}:{d}:{d}\n", .{ path, ln_val.integer + 1, col_val.integer + 1 });
 }
 
 fn toolResultText(alloc: std.mem.Allocator, text: []const u8, is_err: bool) !json.Value {
