@@ -35,6 +35,20 @@ const tool_defs = [_]ToolDef{
         \\{"type":"object","properties":{"file":{"type":"string","description":"Absolute file path"},"line":{"type":"integer","description":"1-based line number"},"column":{"type":"integer","description":"1-based column number"}},"required":["file","line","column"]}
         ,
     },
+    .{
+        .name = "document_symbols",
+        .desc = "List all symbols (functions, types, constants) in a file",
+        .schema =
+        \\{"type":"object","properties":{"file":{"type":"string","description":"Absolute file path"}},"required":["file"]}
+        ,
+    },
+    .{
+        .name = "code_actions",
+        .desc = "Get available code actions (fixes, refactors) at a position",
+        .schema =
+        \\{"type":"object","properties":{"file":{"type":"string","description":"Absolute file path"},"line":{"type":"integer","description":"1-based line number"},"column":{"type":"integer","description":"1-based column number"}},"required":["file","line","column"]}
+        ,
+    },
 };
 
 var client: lsp.LspClient = undefined;
@@ -152,6 +166,8 @@ fn handleToolCall(alloc: std.mem.Allocator, params: json.Value) !json.Value {
     if (std.mem.eql(u8, name, "hover")) return handleHover(alloc, args);
     if (std.mem.eql(u8, name, "goto_definition")) return handleLocationTool(alloc, args, &lsp.LspClient.definition, "No definition found");
     if (std.mem.eql(u8, name, "find_references")) return handleLocationTool(alloc, args, &lsp.LspClient.references, "No references found");
+    if (std.mem.eql(u8, name, "document_symbols")) return handleDocumentSymbols(alloc, args);
+    if (std.mem.eql(u8, name, "code_actions")) return handleCodeActions(alloc, args);
     return try toolResultText(alloc, "unknown tool", true);
 }
 
@@ -252,6 +268,53 @@ fn handleLocationTool(
     return try toolResultText(alloc, if (out.items.len > 0) out.items else empty_msg, false);
 }
 
+fn handleDocumentSymbols(alloc: std.mem.Allocator, args: json.Value) !json.Value {
+    const file = getStr(args, "file") orelse return try toolResultText(alloc, "missing 'file'", true);
+    const uri = try fileUri(alloc, file);
+    const text = try readFile(alloc, file);
+    defer alloc.free(text);
+
+    try client.ensureOpen(uri, text);
+    const result = try client.documentSymbols(uri);
+
+    if (result != .array or result.array.items.len == 0)
+        return try toolResultText(alloc, "No symbols found", false);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    const w = out.writer(alloc);
+    try fmtSymbols(w, result.array.items, 0);
+    return try toolResultText(alloc, out.items, false);
+}
+
+fn handleCodeActions(alloc: std.mem.Allocator, args: json.Value) !json.Value {
+    const file = getStr(args, "file") orelse return try toolResultText(alloc, "missing 'file'", true);
+    const line = getInt(args, "line") orelse return try toolResultText(alloc, "missing 'line'", true);
+    const col = getInt(args, "column") orelse return try toolResultText(alloc, "missing 'column'", true);
+    const uri = try fileUri(alloc, file);
+    const text = try readFile(alloc, file);
+    defer alloc.free(text);
+
+    try client.ensureOpen(uri, text);
+    const result = try client.codeAction(uri, line - 1, col - 1);
+
+    if (result != .array or result.array.items.len == 0)
+        return try toolResultText(alloc, "No code actions available", false);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    const w = out.writer(alloc);
+    for (result.array.items) |action| {
+        if (action != .object) continue;
+        const title = if (action.object.get("title")) |t| if (t == .string) t.string else "?" else "?";
+        const kind = if (action.object.get("kind")) |k| if (k == .string) k.string else "" else "";
+        if (kind.len > 0) {
+            try w.print("[{s}] {s}\n", .{ kind, title });
+        } else {
+            try w.print("{s}\n", .{title});
+        }
+    }
+    return try toolResultText(alloc, out.items, false);
+}
+
 // -- helpers --
 
 fn readLine(alloc: std.mem.Allocator, file: std.fs.File) ![]u8 {
@@ -294,6 +357,50 @@ fn getInt(obj: json.Value, key: []const u8) ?i64 {
     if (obj != .object) return null;
     const v = obj.object.get(key) orelse return null;
     return if (v == .integer) v.integer else null;
+}
+
+const symbol_kinds = [_][]const u8{
+    "", "file", "module", "namespace", "package", "class", "method",
+    "property", "field", "constructor", "enum", "interface", "function",
+    "variable", "constant", "string", "number", "boolean", "array",
+    "object", "key", "null", "enum_member", "struct", "event",
+    "operator", "type_parameter",
+};
+
+fn fmtSymbols(w: anytype, symbols: []const json.Value, depth: usize) !void {
+    for (symbols) |sym| {
+        if (sym != .object) continue;
+        const name = if (sym.object.get("name")) |n| if (n == .string) n.string else "?" else "?";
+        const kind_num = if (sym.object.get("kind")) |k| if (k == .integer) k.integer else 0 else 0;
+        const kind: []const u8 = if (kind_num >= 0 and kind_num < symbol_kinds.len)
+            symbol_kinds[@intCast(kind_num)]
+        else
+            "?";
+
+        var line_num: i64 = 0;
+        if (sym.object.get("range") orelse sym.object.get("location")) |loc| {
+            const range = if (loc == .object and loc.object.get("range") != null)
+                loc.object.get("range").?
+            else
+                loc;
+            if (range == .object) {
+                if (range.object.get("start")) |start| {
+                    if (start == .object) {
+                        if (start.object.get("line")) |ln| {
+                            if (ln == .integer) line_num = ln.integer + 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (0..depth) |_| try w.writeAll("  ");
+        try w.print("{s} {s}:{d}\n", .{ kind, name, line_num });
+
+        if (sym.object.get("children")) |children| {
+            if (children == .array) try fmtSymbols(w, children.array.items, depth + 1);
+        }
+    }
 }
 
 fn fmtLocations(w: anytype, val: json.Value) !void {

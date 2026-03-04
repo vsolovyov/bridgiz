@@ -161,6 +161,35 @@ pub const LspClient = struct {
         return self.sendRequest("textDocument/references", parsed.value);
     }
 
+    pub fn documentSymbols(self: *LspClient, uri: []const u8) !json.Value {
+        const template =
+            \\{{ "textDocument": {{ "uri": "{s}" }} }}
+        ;
+        const s = try std.fmt.allocPrint(self.alloc, template, .{uri});
+        defer self.alloc.free(s);
+        const parsed = try json.parseFromSlice(json.Value, self.alloc, s, .{});
+        defer parsed.deinit();
+        return self.sendRequest("textDocument/documentSymbol", parsed.value);
+    }
+
+    pub fn codeAction(self: *LspClient, uri: []const u8, line: i64, col: i64) !json.Value {
+        const template =
+            \\{{
+            \\  "textDocument": {{ "uri": "{s}" }},
+            \\  "range": {{
+            \\    "start": {{ "line": {d}, "character": {d} }},
+            \\    "end": {{ "line": {d}, "character": {d} }}
+            \\  }},
+            \\  "context": {{ "diagnostics": [] }}
+            \\}}
+        ;
+        const s = try std.fmt.allocPrint(self.alloc, template, .{ uri, line, col, line, col });
+        defer self.alloc.free(s);
+        const parsed = try json.parseFromSlice(json.Value, self.alloc, s, .{});
+        defer parsed.deinit();
+        return self.sendRequest("textDocument/codeAction", parsed.value);
+    }
+
     pub fn takeDiagnostics(self: *LspClient, uri: []const u8) ?json.Value {
         const kv = self.diag_buf.fetchRemove(uri) orelse return null;
         return kv.value;

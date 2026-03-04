@@ -10,6 +10,8 @@ MCP server that exposes [ZLS](https://github.com/zigtools/zls) (Zig Language Ser
 | `hover` | Type info and docs at a position |
 | `goto_definition` | Jump to symbol definition |
 | `find_references` | All references to a symbol |
+| `document_symbols` | List all symbols (functions, types, constants) in a file |
+| `code_actions` | Available fixes and refactors at a position |
 
 All positions are 1-based (line and column).
 

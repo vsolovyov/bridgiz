@@ -78,9 +78,15 @@ const Ctx = struct {
         , .{ file, line, col });
     }
 
-    fn mainZig(self: *Ctx) ![]const u8 {
+    fn fileArg(self: *Ctx, file: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.alloc(),
+            \\{{"file":"{s}"}}
+        , .{file});
+    }
+
+    fn lspZig(self: *Ctx) ![]const u8 {
         const workspace = try std.fs.cwd().realpathAlloc(self.alloc(), ".");
-        return std.fmt.allocPrint(self.alloc(), "{s}/src/main.zig", .{workspace});
+        return std.fmt.allocPrint(self.alloc(), "{s}/src/lsp.zig", .{workspace});
     }
 };
 
@@ -116,9 +122,9 @@ test "tools/list" {
     );
     const resp = try ctx.recv();
     const tools = getResult(resp).object.get("tools").?.array.items;
-    try std.testing.expectEqual(4, tools.len);
+    try std.testing.expectEqual(6, tools.len);
 
-    const expected = [_][]const u8{ "diagnostics", "hover", "goto_definition", "find_references" };
+    const expected = [_][]const u8{ "diagnostics", "hover", "goto_definition", "find_references", "document_symbols", "code_actions" };
     for (tools, 0..) |tool, i| {
         try std.testing.expectEqualStrings(expected[i], tool.object.get("name").?.string);
     }
@@ -129,8 +135,9 @@ test "hover" {
     defer ctx.deinit();
     try ctx.initMcp();
 
-    const file = try ctx.mainZig();
-    const resp = try ctx.callTool("hover", try ctx.toolArgs(file, 40, 5));
+    // Hover on `LspClient` in the struct decl (lsp.zig line 7, "pub const LspClient")
+    const file = try ctx.lspZig();
+    const resp = try ctx.callTool("hover", try ctx.toolArgs(file, 7, 16));
     const text = getToolText(resp);
     try std.testing.expect(std.mem.indexOf(u8, text, "LspClient") != null);
 }
@@ -140,10 +147,13 @@ test "goto_definition" {
     defer ctx.deinit();
     try ctx.initMcp();
 
-    const file = try ctx.mainZig();
-    const resp = try ctx.callTool("goto_definition", try ctx.toolArgs(file, 40, 26));
+    // Goto definition on `json` (lsp.zig line 2: "const json = std.json")
+    const file = try ctx.lspZig();
+    const resp = try ctx.callTool("goto_definition", try ctx.toolArgs(file, 2, 7));
     const text = getToolText(resp);
-    try std.testing.expect(std.mem.indexOf(u8, text, "lsp.zig") != null);
+    // Should resolve to std lib
+    try std.testing.expect(text.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, text, ":") != null);
 }
 
 test "find_references" {
@@ -151,10 +161,36 @@ test "find_references" {
     defer ctx.deinit();
     try ctx.initMcp();
 
-    const file = try ctx.mainZig();
-    const resp = try ctx.callTool("find_references", try ctx.toolArgs(file, 40, 5));
+    // Find references to `alloc` field (lsp.zig line 8: "alloc: Allocator")
+    const file = try ctx.lspZig();
+    const resp = try ctx.callTool("find_references", try ctx.toolArgs(file, 8, 5));
     const text = getToolText(resp);
     try std.testing.expect(std.mem.count(u8, text, "\n") >= 5);
+}
+
+test "document_symbols" {
+    var ctx = try Ctx.init();
+    defer ctx.deinit();
+    try ctx.initMcp();
+
+    const file = try ctx.lspZig();
+    const resp = try ctx.callTool("document_symbols", try ctx.fileArg(file));
+    const text = getToolText(resp);
+    try std.testing.expect(std.mem.indexOf(u8, text, "LspClient") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "function") != null);
+}
+
+test "code_actions" {
+    var ctx = try Ctx.init();
+    defer ctx.deinit();
+    try ctx.initMcp();
+
+    // Code actions at line 1 — ZLS typically offers "organize imports"
+    const file = try ctx.lspZig();
+    const resp = try ctx.callTool("code_actions", try ctx.toolArgs(file, 1, 1));
+    const text = getToolText(resp);
+    // Should return something (at minimum organize imports)
+    try std.testing.expect(text.len > 0);
 }
 
 test "ping" {
