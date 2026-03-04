@@ -106,9 +106,9 @@ fn handleMcpMessage(alloc: std.mem.Allocator, line: []const u8) !void {
                     log.err("respawn failed: {}", .{re});
                 };
             }
-            var err_buf: [256]u8 = undefined;
+            var err_buf: [256]u8 = @splat(0);
             const err_msg = std.fmt.bufPrint(&err_buf, "tool error: {s} (retry may work)", .{@errorName(e)}) catch "tool error";
-            try mcpRespond(alloc, id, toolResultText(alloc, err_msg, true));
+            try mcpRespond(alloc, id, try toolResultText(alloc, err_msg, true));
             log.err("tool call: {}", .{e});
             return;
         };
@@ -142,18 +142,18 @@ fn toolsList(alloc: std.mem.Allocator) !json.Value {
 }
 
 fn handleToolCall(alloc: std.mem.Allocator, params: json.Value) !json.Value {
-    const name = getStr(params, "name") orelse return toolResultText(alloc, "missing tool name", true);
+    const name = getStr(params, "name") orelse return try toolResultText(alloc, "missing tool name", true);
     const args = params.object.get("arguments") orelse @as(json.Value, .{ .object = json.ObjectMap.init(alloc) });
 
     if (std.mem.eql(u8, name, "diagnostics")) return handleDiagnostics(alloc, args);
     if (std.mem.eql(u8, name, "hover")) return handleHover(alloc, args);
-    if (std.mem.eql(u8, name, "goto_definition")) return handleDefinition(alloc, args);
-    if (std.mem.eql(u8, name, "find_references")) return handleReferences(alloc, args);
-    return toolResultText(alloc, "unknown tool", true);
+    if (std.mem.eql(u8, name, "goto_definition")) return handleLocationTool(alloc, args, &lsp.LspClient.definition, "No definition found");
+    if (std.mem.eql(u8, name, "find_references")) return handleLocationTool(alloc, args, &lsp.LspClient.references, "No references found");
+    return try toolResultText(alloc, "unknown tool", true);
 }
 
 fn handleDiagnostics(alloc: std.mem.Allocator, args: json.Value) !json.Value {
-    const file = getStr(args, "file") orelse return toolResultText(alloc, "missing 'file'", true);
+    const file = getStr(args, "file") orelse return try toolResultText(alloc, "missing 'file'", true);
     const uri = try fileUri(alloc, file);
     const text = try readFile(alloc, file);
     defer alloc.free(text);
@@ -166,7 +166,7 @@ fn handleDiagnostics(alloc: std.mem.Allocator, args: json.Value) !json.Value {
 
     if (client.takeDiagnostics(uri)) |diags_val| {
         const diags = diags_val.object.get("diagnostics") orelse
-            return toolResultText(alloc, "No diagnostics", false);
+            return try toolResultText(alloc, "No diagnostics", false);
         if (diags.array.items.len == 0) {
             try w.writeAll("No diagnostics");
         } else {
@@ -190,13 +190,13 @@ fn handleDiagnostics(alloc: std.mem.Allocator, args: json.Value) !json.Value {
         try w.writeAll("No diagnostics received");
     }
 
-    return toolResultText(alloc, out.items, false);
+    return try toolResultText(alloc, out.items, false);
 }
 
 fn handleHover(alloc: std.mem.Allocator, args: json.Value) !json.Value {
-    const file = getStr(args, "file") orelse return toolResultText(alloc, "missing 'file'", true);
-    const line = getInt(args, "line") orelse return toolResultText(alloc, "missing 'line'", true);
-    const col = getInt(args, "column") orelse return toolResultText(alloc, "missing 'column'", true);
+    const file = getStr(args, "file") orelse return try toolResultText(alloc, "missing 'file'", true);
+    const line = getInt(args, "line") orelse return try toolResultText(alloc, "missing 'line'", true);
+    const col = getInt(args, "column") orelse return try toolResultText(alloc, "missing 'column'", true);
     const uri = try fileUri(alloc, file);
     const text = try readFile(alloc, file);
     defer alloc.free(text);
@@ -204,59 +204,50 @@ fn handleHover(alloc: std.mem.Allocator, args: json.Value) !json.Value {
     try client.ensureOpen(uri, text);
     const result = try client.hover(uri, line - 1, col - 1);
 
-    if (result == .null) return toolResultText(alloc, "No hover information", false);
+    if (result == .null) return try toolResultText(alloc, "No hover information", false);
 
     if (result.object.get("contents")) |contents| {
-        if (contents == .string) return toolResultText(alloc, contents.string, false);
+        if (contents == .string) return try toolResultText(alloc, contents.string, false);
         if (contents == .object) {
-            if (contents.object.get("value")) |v| return toolResultText(alloc, v.string, false);
+            if (contents.object.get("value")) |v| return try toolResultText(alloc, v.string, false);
         }
     }
-    return toolResultText(alloc, "No hover information", false);
+    return try toolResultText(alloc, "No hover information", false);
 }
 
-fn handleDefinition(alloc: std.mem.Allocator, args: json.Value) !json.Value {
-    const file = getStr(args, "file") orelse return toolResultText(alloc, "missing 'file'", true);
-    const line = getInt(args, "line") orelse return toolResultText(alloc, "missing 'line'", true);
-    const col = getInt(args, "column") orelse return toolResultText(alloc, "missing 'column'", true);
+const LspPositionFn = *const fn (*lsp.LspClient, []const u8, i64, i64) anyerror!json.Value;
+
+fn handleLocationTool(
+    alloc: std.mem.Allocator,
+    args: json.Value,
+    lsp_fn: LspPositionFn,
+    comptime empty_msg: []const u8,
+) !json.Value {
+    const file = getStr(args, "file") orelse return try toolResultText(alloc, "missing 'file'", true);
+    const line = getInt(args, "line") orelse return try toolResultText(alloc, "missing 'line'", true);
+    const col = getInt(args, "column") orelse return try toolResultText(alloc, "missing 'column'", true);
     const uri = try fileUri(alloc, file);
     const text = try readFile(alloc, file);
     defer alloc.free(text);
 
     try client.ensureOpen(uri, text);
-    const result = try client.definition(uri, line - 1, col - 1);
+    const result = try lsp_fn(&client, uri, line - 1, col - 1);
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     try fmtLocations(out.writer(alloc), result);
-    return toolResultText(alloc, if (out.items.len > 0) out.items else "No definition found", false);
-}
-
-fn handleReferences(alloc: std.mem.Allocator, args: json.Value) !json.Value {
-    const file = getStr(args, "file") orelse return toolResultText(alloc, "missing 'file'", true);
-    const line = getInt(args, "line") orelse return toolResultText(alloc, "missing 'line'", true);
-    const col = getInt(args, "column") orelse return toolResultText(alloc, "missing 'column'", true);
-    const uri = try fileUri(alloc, file);
-    const text = try readFile(alloc, file);
-    defer alloc.free(text);
-
-    try client.ensureOpen(uri, text);
-    const result = try client.references(uri, line - 1, col - 1);
-
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    try fmtLocations(out.writer(alloc), result);
-    return toolResultText(alloc, if (out.items.len > 0) out.items else "No references found", false);
+    return try toolResultText(alloc, if (out.items.len > 0) out.items else empty_msg, false);
 }
 
 // -- helpers --
 
 fn readLine(alloc: std.mem.Allocator, file: std.fs.File) ![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(alloc);
     var byte: [1]u8 = undefined;
     while (true) {
         const n = file.read(&byte) catch return error.ReadFailed;
         if (n == 0) {
-            if (buf.items.len > 0) return buf.toOwnedSlice(alloc);
-            buf.deinit(alloc);
+            if (buf.items.len > 0) return try buf.toOwnedSlice(alloc);
             return error.EndOfStream;
         }
         if (byte[0] == '\n') {
@@ -310,42 +301,31 @@ fn fmtOneLoc(w: anytype, loc: json.Value) !void {
     try w.print("{s}:{d}:{d}\n", .{ path, ln, col });
 }
 
-fn toolResultText(alloc: std.mem.Allocator, text: []const u8, is_err: bool) json.Value {
+fn toolResultText(alloc: std.mem.Allocator, text: []const u8, is_err: bool) !json.Value {
     var cobj = json.ObjectMap.init(alloc);
-    cobj.put("type", .{ .string = "text" }) catch {};
-    cobj.put("text", .{ .string = text }) catch {};
+    try cobj.put("type", .{ .string = "text" });
+    try cobj.put("text", .{ .string = text });
+
+    var content: std.ArrayListUnmanaged(json.Value) = .empty;
+    try content.append(alloc, .{ .object = cobj });
 
     var result = json.ObjectMap.init(alloc);
-    result.put("content", b: {
-        var arr: std.ArrayListUnmanaged(json.Value) = .empty;
-        arr.append(alloc, .{ .object = cobj }) catch {};
-        break :b .{ .array = .{ .items = arr.items, .capacity = arr.capacity, .allocator = alloc } };
-    }) catch {};
-    result.put("isError", .{ .bool = is_err }) catch {};
+    try result.put("content", .{ .array = .{ .items = content.items, .capacity = content.capacity, .allocator = alloc } });
+    try result.put("isError", .{ .bool = is_err });
     return .{ .object = result };
 }
 
 fn mcpRespond(alloc: std.mem.Allocator, id: ?json.Value, result: json.Value) !void {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(alloc);
-    const w = buf.writer(alloc);
-
-    const result_json = try json.Stringify.valueAlloc(alloc, result, .{});
-    defer alloc.free(result_json);
-
-    try w.writeAll("{\"jsonrpc\":\"2.0\"");
-    if (id) |id_val| {
-        const id_json = try json.Stringify.valueAlloc(alloc, id_val, .{});
-        defer alloc.free(id_json);
-        try w.print(",\"id\":{s}", .{id_json});
-    }
-    try w.print(",\"result\":{s}}}\n", .{result_json});
-
-    const stdout = std.fs.File.stdout();
-    try stdout.writeAll(buf.items);
+    const payload = try json.Stringify.valueAlloc(alloc, result, .{});
+    defer alloc.free(payload);
+    try mcpWrite(alloc, id, ",\"result\":{s}", .{payload});
 }
 
 fn mcpError(alloc: std.mem.Allocator, id: ?json.Value, code: i32, message: []const u8) !void {
+    try mcpWrite(alloc, id, ",\"error\":{{\"code\":{d},\"message\":\"{s}\"}}", .{ code, message });
+}
+
+fn mcpWrite(alloc: std.mem.Allocator, id: ?json.Value, comptime fmt: []const u8, args: anytype) !void {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(alloc);
     const w = buf.writer(alloc);
@@ -356,7 +336,7 @@ fn mcpError(alloc: std.mem.Allocator, id: ?json.Value, code: i32, message: []con
         defer alloc.free(id_json);
         try w.print(",\"id\":{s}", .{id_json});
     }
-    try w.print(",\"error\":{{\"code\":{d},\"message\":\"{s}\"}}}}\n", .{ code, message });
+    try w.print(fmt ++ "}}\n", args);
 
     const stdout = std.fs.File.stdout();
     try stdout.writeAll(buf.items);

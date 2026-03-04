@@ -17,12 +17,12 @@ pub const LspClient = struct {
     resp_arena: std.heap.ArenaAllocator,
 
     pub fn spawn(alloc: Allocator, lsp_cmd: []const u8) !LspClient {
-        var child = std.process.Child.init(&.{lsp_cmd}, alloc);
-        child.stdin_behavior = .Pipe;
-        child.stdout_behavior = .Pipe;
-        child.stderr_behavior = .Pipe;
-        try child.spawn();
-        return .{ .alloc = alloc, .process = child, .lsp_cmd = lsp_cmd, .resp_arena = std.heap.ArenaAllocator.init(alloc) };
+        return .{
+            .alloc = alloc,
+            .process = try spawnChild(alloc, lsp_cmd),
+            .lsp_cmd = lsp_cmd,
+            .resp_arena = std.heap.ArenaAllocator.init(alloc),
+        };
     }
 
     pub fn deinit(self: *LspClient) void {
@@ -33,17 +33,19 @@ pub const LspClient = struct {
     pub fn respawn(self: *LspClient) !void {
         log.warn("respawning ZLS", .{});
         _ = self.process.kill() catch {};
+        self.process = try spawnChild(self.alloc, self.lsp_cmd);
+        self.next_id = 1;
+        self.open_versions.clearRetainingCapacity();
+        _ = try self.doInitialize();
+    }
 
-        var child = std.process.Child.init(&.{self.lsp_cmd}, self.alloc);
+    fn spawnChild(alloc: Allocator, lsp_cmd: []const u8) !std.process.Child {
+        var child = std.process.Child.init(&.{lsp_cmd}, alloc);
         child.stdin_behavior = .Pipe;
         child.stdout_behavior = .Pipe;
         child.stderr_behavior = .Pipe;
         try child.spawn();
-        self.process = child;
-        self.next_id = 1;
-        self.open_versions.clearRetainingCapacity();
-
-        _ = try self.doInitialize();
+        return child;
     }
 
     pub fn dumpStderr(self: *LspClient) void {
@@ -229,7 +231,7 @@ pub const LspClient = struct {
         const file = self.process.stdout.?;
 
         // Read headers byte-by-byte until \r\n\r\n
-        var hdr_buf: [4096]u8 = undefined;
+        var hdr_buf: [4096]u8 = @splat(0);
         var hdr_len: usize = 0;
         while (hdr_len + 1 < hdr_buf.len) {
             const n = file.read(hdr_buf[hdr_len..][0..1]) catch return error.ReadFailed;
@@ -279,10 +281,11 @@ pub const LspClient = struct {
             const uri_val = params.object.get("uri") orelse return;
             if (uri_val != .string) return;
 
-            const key = self.alloc.dupe(u8, uri_val.string) catch return;
-            self.diag_buf.put(self.alloc, key, params) catch {
-                self.alloc.free(key);
-            };
+            const gop = self.diag_buf.getOrPut(self.alloc, uri_val.string) catch return;
+            if (!gop.found_existing) {
+                gop.key_ptr.* = self.alloc.dupe(u8, uri_val.string) catch return;
+            }
+            gop.value_ptr.* = params;
         }
     }
 };
